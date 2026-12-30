@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from product_business import format_money
+from product_business import MIXED_PRODUCTS_MESSAGE, format_money
 from transaction_utils import append_jsonl
 
 
@@ -150,7 +150,10 @@ def apply_policy_to_record(record: dict[str, Any], policy: dict[str, Any]) -> di
     elif action == "reject":
         record["status"] = "rejected"
 
-    if record["status"] not in {"accepted", "memory_matched"} or str(record.get("product_id") or "") == "unknown":
+    if status == "mixed_products":
+        total_price = None
+        pricing = {"mode": "blocked", "base_price": None, "discount": 0.0, "reason": MIXED_PRODUCTS_MESSAGE}
+    elif record["status"] not in {"accepted", "memory_matched"} or str(record.get("product_id") or "") == "unknown":
         total_price = None
         pricing = {
             "mode": "pending_confirmation",
@@ -168,7 +171,9 @@ def apply_policy_to_record(record: dict[str, Any], policy: dict[str, Any]) -> di
     record["total_price"] = total_price
     record["pricing"] = pricing
 
-    if record["status"] == "rejected":
+    if status == "mixed_products":
+        record["voice_text"] = MIXED_PRODUCTS_MESSAGE
+    elif record["status"] == "rejected":
         record["voice_text"] = render_template(policy["reject_voice_template"], record)
     elif record["status"] in {"needs_confirm", "low_confidence", "unknown"}:
         record["voice_text"] = render_template(policy["confirm_voice_template"], record)

@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from product_business import format_money
+from product_business import MIXED_PRODUCTS_MESSAGE, format_money
 from transaction_utils import append_jsonl
 from tts_output import speak_text
 
@@ -59,6 +59,7 @@ STATE_TEXT = {
 STATUS_TEXT = {
     "accepted": "已可靠识别",
     "memory_matched": "商品记忆匹配",
+    "mixed_products": "请分开称重",
     "manually_confirmed": "已人工确认",
     "low_confidence": "低置信度",
     "needs_confirm": "需要人工确认",
@@ -181,6 +182,8 @@ def latest_text(record: dict[str, Any] | None) -> str:
 def price_text(record: dict[str, Any] | None) -> str:
     if not record:
         return "暂时没有可以播报的价格。"
+    if record.get("status") == "mixed_products":
+        return MIXED_PRODUCTS_MESSAGE
     product_name = record.get("product_name") or record.get("product_id") or "未知商品"
     total = record.get("total_price")
     unit_price = record.get("unit_price")
@@ -192,10 +195,12 @@ def price_text(record: dict[str, Any] | None) -> str:
     return f"{product_name}，单价{format_money(float(unit_price))}元每{unit}，总价{format_money(float(total))}元。"
 
 
-# TTS 文案：待确认交易 5 状态分支（needs_confirm/low_confidence/unknown/rejected/其他）
+# TTS 文案：待确认交易和混放提示
 def pending_text(record: dict[str, Any] | None) -> str:
     if not record:
         return "暂时没有交易需要确认。"
+    if record.get("status") == "mixed_products":
+        return MIXED_PRODUCTS_MESSAGE
     status = str(record.get("status") or "")
     product_name = record.get("product_name") or record.get("product_id") or "未知商品"
     if status == "needs_confirm":

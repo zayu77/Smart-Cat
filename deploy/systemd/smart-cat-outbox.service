@@ -1,0 +1,13 @@
+[Unit]
+Description=Smart-Cat MQTT outbox publish
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/home/cat/Smart-Cat
+EnvironmentFile=-/etc/smart-cat/edge.env
+ExecStart=/bin/bash /home/cat/Smart-Cat/deploy/run_outbox_publish.sh
+StandardOutput=journal
+StandardError=journal

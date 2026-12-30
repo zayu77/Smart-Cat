@@ -1,0 +1,12 @@
+# Copy this file to a local toolchain file and adjust compiler paths.
+# Example:
+# cmake -S edge -B edge/build-rk3576 -DCMAKE_TOOLCHAIN_FILE=edge/cmake/aarch64-linux-gnu.toolchain.cmake
+
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc CACHE FILEPATH "AArch64 C compiler")
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++ CACHE FILEPATH "AArch64 C++ compiler")
+
+# Avoid executing ARM binaries during CMake feature checks on the host.
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)

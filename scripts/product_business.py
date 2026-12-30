@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+MIXED_PRODUCTS_MESSAGE = "检测到多种商品，请分开称重。"
+
 
 # 从 JSON 文件加载商品表（原样返回，不做字段转换）
 def load_products(path: Path) -> dict:
@@ -31,6 +33,8 @@ def format_money(value: float) -> str:
 
 # 根据业务状态生成 TTS 中文播报文本（不同状态播报不同内容）
 def build_voice_text(product: dict, confidence: float, weight_g: float | None, total_price: float | None, status: str) -> str:
+    if status == "mixed_products":
+        return MIXED_PRODUCTS_MESSAGE
     name = product.get("voice_name") or product.get("name")
     unit_price = format_money(float(product["unit_price"]))
     unit = product.get("unit", "斤")

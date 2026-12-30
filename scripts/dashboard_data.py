@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote
 
-from product_business import build_voice_text
+from product_business import MIXED_PRODUCTS_MESSAGE, build_voice_text
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -614,6 +614,8 @@ def update_transaction_record(records_path: Path, products_path: Path, transacti
         if str(record.get("transaction_id", "")) != transaction_id:
             continue
 
+        if record.get("status") == "mixed_products":
+            raise ValueError(MIXED_PRODUCTS_MESSAGE)
         before = correction_snapshot(record)
         product = dict(products[product_id])
         product["unit_price"] = unit_price

@@ -5,18 +5,25 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
+import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
+from checkout_metrics import Attempt, annotate, environment, measuring, rss_mib, runtime_version
 from device_policy import append_device_event, build_device_event, load_policy
 from hx711_reader import HX711, HX711Config, filtered_raw, grams_from_raw, load_config
 from mqtt_publisher import load_mqtt_config, publish_device_event
 from predict_rknn_detector import RKNNDetector
-from smart_scale_demo import CameraCapture, parse_transaction_args, run_transaction as run_smart_scale_transaction
+from smart_scale_demo import (
+    CameraCapture, WeightChanged, parse_transaction_args, verify_weight,
+    run_transaction as run_smart_scale_transaction,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,25 +98,94 @@ def sync_remote_config(args) -> bool:
     return completed.returncode == 0
 
 
-# 用子进程跑一次 smart_scale_demo.py(--subprocess-transaction 模式),把已读到的重量和原始值注入,返回退出码
-def run_transaction_subprocess(args, weight_g: float, raw: float) -> int:
-    command = [
-        sys.executable,
-        str(ROOT / "scripts" / "smart_scale_demo.py"),
-        "--runtime-config",
-        args.runtime_config,
-        "--device-policy",
-        args.device_policy,
-        "--weight-g",
-        f"{weight_g:.2f}",
-        "--weight-raw",
-        f"{raw:.2f}",
-        "--weight-source",
-        "service_trigger",
-    ]
-    command.extend(args.transaction_args)
-    completed = subprocess.run(command, cwd=ROOT, check=False)
-    return completed.returncode
+class WeightGuard:
+    """Only one thread owns the HX711. Latch any change until checkout ends."""
+
+    def __init__(self, reader, args, initial):
+        self.reader, self.args, self.initial = reader, args, initial
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.watch, name="weight-guard")
+        self.error = None
+        self.readings = 0
+        self.last_g = None
+
+    def check(self):
+        args = self.args
+        _, current = self.reader.read_once(args.samples, args.sample_interval, args.max_deviation)
+        self.readings += 1
+        self.last_g = current if math.isfinite(current) else None
+        verify_weight(self.initial, current, args.stable_delta_g, args.weight_threshold_g)
+        return current
+
+    def watch(self):
+        try:
+            while not self.stop.is_set():
+                self.check()
+                self.stop.wait(0.01)
+        except Exception as exc:
+            self.error = exc
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+
+    def verify(self):
+        if self.args.test_hold:
+            time.sleep(self.args.test_hold)
+        self.close()
+        if self.error:
+            raise self.error
+        return self.check()
+
+
+def _child_transaction(args, weight_g, raw, connection, trace):
+    # 子进程不打开 GPIO，提交前必须收到父进程的复核结果。
+    def verify():
+        connection.send(("verify",))
+        status, result = connection.recv()
+        if status == "changed":
+            raise WeightChanged(result)
+        if status == "error":
+            raise RuntimeError(result)
+        return result
+
+    runner = TransactionRunner(args)
+    with connection, measuring(trace):
+        try:
+            code = runner.run(weight_g, raw, verify)
+            annotate(rss_mib=rss_mib())
+            connection.send(("done", code, trace))
+        finally:
+            runner.close()
+
+
+def run_transaction_subprocess(args, weight_g, raw, verify, trace):
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    proc = ctx.Process(target=_child_transaction, args=(args, weight_g, raw, child, trace))
+    with parent, child:
+        proc.start()
+        child.close()
+        try:
+            message = parent.recv()
+            if message[0] == "verify":
+                try:
+                    reply = ("ok", verify())
+                except WeightChanged as exc:
+                    reply = ("changed", str(exc))
+                except Exception as exc:
+                    reply = ("error", str(exc))
+                parent.send(reply)
+                message = parent.recv()
+            _, code, child_trace = message
+            if trace:
+                trace.row, trace.ms = child_trace.row, child_trace.ms
+            proc.join()
+            return code
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+            proc.join()
 
 
 # 把相对路径补全为相对于项目根 ROOT 的绝对路径,绝对路径原样返回
@@ -118,7 +194,7 @@ def relative_path(path: str | Path) -> Path:
     return value if value.is_absolute() else ROOT / value
 
 
-# 长寿命的交易执行器:缓存 RKNN 推理器和相机(避免每笔交易重新加载),并复用服务进程的 CLI 配置
+# 摄像头常驻，RKNN 空闲预加载、单笔使用后释放。
 class TransactionRunner:
     # 持有服务进程的 argparse 命名空间 + RKNN 推理器和相机的懒加载缓存(key 用于检测参数变化)
     def __init__(self, service_args) -> None:
@@ -127,6 +203,8 @@ class TransactionRunner:
         self.rknn_key: tuple | None = None
         self.camera_capture: CameraCapture | None = None
         self.camera_key: tuple | None = None
+        self.init_ms = None
+        self.sdk = None
 
     # 释放 RKNN 推理器(常驻内存较大,NPU 也独占)和相机硬件,清空 key
     def close_rknn(self) -> None:
@@ -150,6 +228,7 @@ class TransactionRunner:
     # 把服务侧参数 + 当前重量拼成 smart_scale_demo.py 的 argv 列表(包含 --runtime-config/--device-policy/--weight-g)
     def build_transaction_argv(self, weight_g: float, raw: float) -> list[str]:
         argv = [
+            *self.service_args.transaction_args,
             "--runtime-config",
             self.service_args.runtime_config,
             "--device-policy",
@@ -160,9 +239,26 @@ class TransactionRunner:
             f"{raw:.2f}",
             "--weight-source",
             "service_trigger",
+            "--events", self.service_args.events,
         ]
-        argv.extend(self.service_args.transaction_args)
+        if self.service_args.test_dir:
+            root = Path(self.service_args.test_dir)
+            argv.extend(["--records", str(root / "transactions.jsonl"),
+                         "--image-output", str(root / "current.jpg"), "--output-dir", str(root)])
         return argv
+
+    def parameters(self, weight_g, raw):
+        params = parse_transaction_args(self.build_transaction_argv(weight_g, raw))
+        cfg = params[0]
+        if self.service_args.test_dir:
+            # 独立测试包可解压在 outputs 下，配置与模型均从启动目录读取。
+            cfg.model = str(Path(cfg.model or "models/yolo_product_detector.rknn").resolve())
+            cfg.labels = str(Path(cfg.labels or "models/yolo_product_detector.labels.json").resolve())
+            cfg.mqtt = bool(self.service_args.test_mqtt_config)
+            if cfg.mqtt:
+                cfg.mqtt_config = self.service_args.test_mqtt_config
+                cfg.mqtt_optional = True
+        return params
 
     # 算出当前交易参数对应的 RKNN 缓存 key,只有模型/标签/imgsz/layout/float_input/sigmoid 完全一致才复用同一个推理器
     def predictor_key(self, transaction_args) -> tuple:
@@ -188,6 +284,7 @@ class TransactionRunner:
         self.close_rknn()
         if self.service_args.verbose:
             print(f"[RKNN] loading {reason}: {model_path}")
+        start = time.monotonic()
         with quiet_stdio(not self.service_args.verbose):
             self.rknn_predictor = RKNNDetector(
                 model_path=relative_path(model_path),
@@ -197,6 +294,9 @@ class TransactionRunner:
                 float_input=bool(transaction_args.rknn_float_input),
                 score_sigmoid=bool(transaction_args.det_score_sigmoid),
             )
+        self.init_ms = round((time.monotonic() - start) * 1000, 3)
+        if self.service_args.profile:
+            self.sdk = runtime_version(self.rknn_predictor)
         self.rknn_key = key
         if self.service_args.verbose:
             print("[RKNN] ready for next transaction")
@@ -206,9 +306,7 @@ class TransactionRunner:
     def preload_idle(self) -> None:
         if self.service_args.subprocess_transaction:
             return
-        transaction_args, _runtime_path, _runtime_config, _policy_path, _device_policy = parse_transaction_args(
-            self.build_transaction_argv(0.0, 0.0)
-        )
+        transaction_args, *_ = self.parameters(0.0, 0.0)
         self.load_predictor(transaction_args, "while idle")
         self.camera_for(transaction_args)
 
@@ -244,12 +342,12 @@ class TransactionRunner:
         return self.camera_capture
 
     # 执行一次交易:parse 参数 → 拿 RKNN → 拿相机 → 调 run_smart_scale_transaction,失败仅记日志并保证 finally 里关 RKNN
-    def run(self, weight_g: float, raw: float) -> int:
+    def run(self, weight_g: float, raw: float, recheck) -> int:
         try:
-            transaction_args, runtime_path, runtime_config, policy_path, device_policy = parse_transaction_args(
-                self.build_transaction_argv(weight_g, raw)
-            )
+            transaction_args, runtime_path, runtime_config, policy_path, device_policy = self.parameters(weight_g, raw)
+            previous = self.rknn_predictor
             predictor = self.take_predictor_for_transaction(transaction_args)
+            annotate(preloaded=previous is predictor, rknn_init_ms=self.init_ms, runtime_sdk=self.sdk)
             camera_capture = self.camera_for(transaction_args)
             run_smart_scale_transaction(
                 transaction_args,
@@ -259,9 +357,16 @@ class TransactionRunner:
                 device_policy,
                 rknn_predictor=predictor,
                 camera_capture=camera_capture,
+                recheck=recheck,
             )
             return 0
+        except WeightChanged as exc:
+            annotate(error=str(exc))
+            print(f"[CANCELLED] {exc}. Remove all items and retry.")
+            return 2
         except Exception as exc:
+            annotate(error=str(exc))
+            self.close_camera()
             print(f"[ERROR] transaction failed: {exc}")
             return 1
         finally:
@@ -288,7 +393,7 @@ def load_device_id(runtime_config_path: Path) -> str:
     return str(data.get("device_id") or "lubancat3_demo_001")
 
 
-# 发服务级事件:写本地 status_file + 追加到 events.jsonl + 推 MQTT;heartbeat_interval<=0 时整个跳过
+# 状态变化始终落本地。测试目录内不发送服务心跳和状态。
 def publish_service_event(
     args,
     event_type: str,
@@ -298,8 +403,6 @@ def publish_service_event(
     message: str = "",
     extra: dict | None = None,
 ) -> None:
-    if args.heartbeat_interval <= 0:
-        return
     runtime_config_path = Path(args.runtime_config)
     policy_path = Path(args.device_policy)
     try:
@@ -324,21 +427,26 @@ def publish_service_event(
         extra=payload,
     )
     status_path = Path(args.status_file)
-    status_path.parent.mkdir(parents=True, exist_ok=True)
-    status_path.write_text(
-        json.dumps({
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "device_id": event.get("device_id", ""),
-            "service_state": state,
-            "current_weight_g": payload.get("current_weight_g"),
-            "transaction_count": transaction_count,
-            "event_type": event_type,
-            "message": message,
-            "event_id": event.get("event_id", ""),
-        }, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    append_device_event(Path(args.events), event)
+    try:
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(
+            json.dumps({
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "device_id": event.get("device_id", ""),
+                "service_state": state,
+                "current_weight_g": payload.get("current_weight_g"),
+                "transaction_count": transaction_count,
+                "event_type": event_type,
+                "message": message,
+                "event_id": event.get("event_id", ""),
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        append_device_event(Path(args.events), event)
+    except OSError as exc:
+        print(f"[WARN] failed to save service event: {exc}")
+    if args.test_dir or args.heartbeat_interval <= 0:
+        return
     try:
         mqtt_config = load_mqtt_config(Path(args.mqtt_config))
         publish_device_event(event, mqtt_config)
@@ -346,7 +454,39 @@ def publish_service_event(
         print(f"[WARN] service event publish failed: {exc}")
 
 
-# 长寿命服务主循环:解析 CLI → 打印启动信息 → 不停读重量 → 根据 IDLE/WAIT_STABLE/RUN_TRANSACTION/WAIT_REMOVE 状态机触发交易
+def checkout(args, reader, runner, weight, raw, triggered_at, stable_at, index, count):
+    trace = None
+    if args.profile:
+        cold = index == 0 or args.subprocess_transaction or runner.camera_capture is None or not runner.camera_capture.warmed
+        trace = Attempt(triggered_at, stable_at, phase="cold" if cold else "warm",
+                        attempt=index + 1, weight_g=weight)
+    guard = WeightGuard(reader, args, weight)
+    guard.thread.start()
+    with measuring(trace):
+        try:
+            publish_service_event(args, "service_state", "RUN_TRANSACTION", weight, count,
+                                  "Stable weight reached, running transaction.")
+            if args.subprocess_transaction:
+                code = run_transaction_subprocess(args, weight, raw, guard.verify, trace)
+            else:
+                code = runner.run(weight, raw, guard.verify)
+        except Exception as exc:
+            annotate(error=str(exc))
+            print(f"[ERROR] checkout failed: {exc}")
+            code = 1
+        finally:
+            guard.close()
+    if trace:
+        trace.row["guard_readings"] = guard.readings
+        trace.row["last_guard_g"] = guard.last_g
+        try:
+            trace.save(Path(args.profile), code)
+        except OSError as exc:
+            print(f"[WARN] failed to save profile: {exc}")
+    return code
+
+
+# 长寿命服务主循环
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run Smart-Cat as a long-running weight-triggered service.",
@@ -364,6 +504,12 @@ def main() -> int:
     parser.add_argument("--empty-threshold-g", type=float, default=20.0, help="Weight below this value means the scale is empty.")
     parser.add_argument("--stable-samples", type=int, default=5, help="Number of consecutive stable readings required.")
     parser.add_argument("--stable-delta-g", type=float, default=3.0, help="Maximum weight range across stable readings.")
+    parser.add_argument("--empty-samples", type=int, default=2, help="Consecutive empty readings required to rearm.")
+    parser.add_argument("--profile", help="Append one timing JSON line per attempt.")
+    parser.add_argument("--test-dir", help="Isolate device logs, records, images and timings. Disable sync and live MQTT.")
+    parser.add_argument("--test-hold", type=float, default=0, help="Extra seconds before recheck in test mode only.")
+    parser.add_argument("--test-mqtt-config", help="Explicit test broker configuration, only with --test-dir.")
+    parser.add_argument("--limit", type=int, default=0, help="Exit after N attempts (0 for unlimited).")
     parser.add_argument("--poll-interval", type=float, default=0.3, help="Delay between service polling reads.")
     parser.add_argument("--cooldown", type=float, default=2.0, help="Delay after a transaction before waiting for removal.")
     parser.add_argument("--sync-timeout", type=float, default=3.0, help="MQTT retained config sync timeout.")
@@ -372,13 +518,31 @@ def main() -> int:
     parser.add_argument("--events", default="records/device_events.jsonl", help="Local device events JSONL path.")
     parser.add_argument("--status-file", default="records/service_status.json", help="Current service status JSON path.")
     parser.add_argument("--no-sync", action="store_true", help="Do not sync runtime config and device policy while idle.")
-    parser.add_argument("--subprocess-transaction", action="store_true", help="Run each transaction through smart_scale_demo.py subprocess, useful for fallback debugging.")
+    parser.add_argument("--cold-start", action="store_true", help="Skip idle preload for the first attempt.")
+    parser.add_argument("--subprocess-transaction", action="store_true", help="Run each transaction in a fresh process, keeping GPIO in the parent.")
     parser.add_argument("--once", action="store_true", help="Exit after the first triggered transaction.")
     parser.add_argument("--verbose", action="store_true", help="Show detailed MQTT sync and RKNN runtime logs.")
     parser.add_argument("transaction_args", nargs=argparse.REMAINDER, help="Extra args passed to smart_scale_demo.py after --.")
     args = parser.parse_args()
     if args.transaction_args and args.transaction_args[0] == "--":
         args.transaction_args = args.transaction_args[1:]
+    if min(args.samples, args.stable_samples, args.empty_samples) < 1 or args.limit < 0:
+        parser.error("Invalid sample or attempt count")
+    if not (0 < args.empty_threshold_g < args.weight_threshold_g and math.isfinite(args.stable_delta_g) and args.stable_delta_g >= 0):
+        parser.error("Require 0 <= empty threshold < trigger and non-negative tolerance")
+    if not args.test_dir and (args.test_hold or args.test_mqtt_config):
+        parser.error("Test options require --test-dir")
+    if args.test_dir:
+        if args.test_mqtt_config and not Path(args.test_mqtt_config).is_file():
+            parser.error("Test MQTT configuration not found")
+        root = Path(args.test_dir)
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
+            parser.error("Select a new or empty --test-dir for each run")
+        args.no_sync = True
+        args.events = str(root / "events.jsonl")
+        args.status_file = str(root / "status.json")
+        args.profile = str(root / "profile.jsonl")
+        print(f"[TEST] output={root}, MQTT={args.test_mqtt_config or 'disabled'}")
 
     sync_text = "disabled" if args.no_sync else f"{args.sync_interval:g}s"
     heartbeat_text = f"{args.heartbeat_interval:g}s" if args.heartbeat_interval > 0 else "disabled"
@@ -389,9 +553,20 @@ def main() -> int:
         f"sync={sync_text}, heartbeat={heartbeat_text}. Ctrl+C to stop."
     )
 
-    reader = WeightReader(Path(args.hx711_config), args.gpio_backend)
     transaction_runner = TransactionRunner(args)
+    config, *_ = transaction_runner.parameters(0, 0)
+    if args.profile:
+        path = Path(args.profile)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = environment(config)
+        meta.update(samples=args.samples, stable_samples=args.stable_samples, stable_delta_g=args.stable_delta_g,
+                    weight_threshold_g=args.weight_threshold_g, empty_threshold_g=args.empty_threshold_g,
+                    test_hold=args.test_hold, subprocess=args.subprocess_transaction)
+        path.with_suffix(".environment.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    reader = WeightReader(Path(args.hx711_config), args.gpio_backend)
     stable_window: list[tuple[float, float]] = []
+    empty_count = 0
+    attempt_count = 0
     state = "IDLE"
     transaction_count = 0
     last_sync_at = 0.0
@@ -406,7 +581,11 @@ def main() -> int:
                     args.sample_interval,
                     args.max_deviation,
                 )
+                if not math.isfinite(weight_g):
+                    raise ValueError("Invalid weight")
             except Exception as exc:
+                stable_window.clear()
+                empty_count = 0
                 print(f"[ERROR] weight read failed: {exc}")
                 time.sleep(max(args.poll_interval, 1.0))
                 continue
@@ -418,6 +597,7 @@ def main() -> int:
 
             if state == "IDLE":
                 if weight_g >= args.weight_threshold_g:
+                    triggered_at = now
                     stable_window = [(raw, weight_g)]
                     state = "WAIT_STABLE"
                     print(f"[WAIT_STABLE] detected {weight_g:.1f} g")
@@ -429,33 +609,19 @@ def main() -> int:
                         transaction_count,
                         "Object detected, waiting for stable weight.",
                     )
-                elif not args.no_sync and weight_g < args.empty_threshold_g:
-                    now = time.monotonic()
-                    sync_status = "skip"
-                    prepare_status = "ready"
-                    did_prepare = False
-                    if last_sync_at <= 0 or now - last_sync_at >= args.sync_interval:
-                        sync_status = "ok" if sync_remote_config(args) else "failed"
+                elif weight_g < args.empty_threshold_g:
+                    sync_due = not args.no_sync and (last_sync_at <= 0 or now - last_sync_at >= args.sync_interval)
+                    if sync_due:
+                        if not sync_remote_config(args):
+                            print("[WARN] sync failed, using local configuration")
                         last_sync_at = time.monotonic()
-                        transaction_runner.close_rknn()
-                        transaction_runner.close_camera()
-                        did_prepare = True
-                    if transaction_runner.rknn_predictor is None:
+                    needs_prepare = (sync_due or transaction_runner.rknn_predictor is None
+                                     or transaction_runner.camera_capture is None)
+                    skip = args.subprocess_transaction or (args.cold_start and attempt_count == 0)
+                    if needs_prepare and not skip:
                         try:
                             transaction_runner.preload_idle()
-                            prepare_status = "ready"
-                            did_prepare = True
-                        except Exception as exc:
-                            prepare_status = "failed"
-                            did_prepare = True
-                            print(f"[WARN] idle prepare failed: {exc}")
-                    if did_prepare:
-                        print(f"[IDLE] ready: sync={sync_status}, rknn={prepare_status}, camera={prepare_status}, weight={weight_g:.1f} g")
-                elif args.no_sync and weight_g < args.empty_threshold_g:
-                    if transaction_runner.rknn_predictor is None:
-                        try:
-                            transaction_runner.preload_idle()
-                            print(f"[IDLE] ready: sync=disabled, rknn=ready, camera=ready, weight={weight_g:.1f} g")
+                            print(f"[IDLE] ready for attempt #{attempt_count + 1}, weight={weight_g:.1f} g", flush=True)
                         except Exception as exc:
                             print(f"[WARN] idle prepare failed: {exc}")
             elif state == "WAIT_STABLE":
@@ -472,6 +638,8 @@ def main() -> int:
                         transaction_count,
                         "Object removed before stable weight.",
                     )
+                elif weight_g < args.weight_threshold_g:
+                    stable_window.clear()
                 else:
                     stable_window.append((raw, weight_g))
                     stable_window = stable_window[-args.stable_samples :]
@@ -479,41 +647,36 @@ def main() -> int:
                     if len(stable_window) >= args.stable_samples and is_stable(weights, args.stable_delta_g):
                         stable_raw = sum(item[0] for item in stable_window) / len(stable_window)
                         stable_weight = sum(weights) / len(weights)
-                        print(f"[RUN_TRANSACTION] stable weight {stable_weight:.1f} g")
+                        stable_at = now
+                        print(f"[RUN_TRANSACTION] stable weight {stable_weight:.1f} g", flush=True)
                         state = "RUN_TRANSACTION"
-                        publish_service_event(
-                            args,
-                            "service_state",
-                            state,
-                            stable_weight,
-                            transaction_count,
-                            "Stable weight reached, running transaction.",
-                        )
-                        if args.subprocess_transaction:
-                            code = run_transaction_subprocess(args, stable_weight, stable_raw)
-                        else:
-                            code = transaction_runner.run(stable_weight, stable_raw)
-                        transaction_count += 1
-                        print(f"[WAIT_REMOVE] transaction #{transaction_count} exit={code}")
+                        code = checkout(args, reader, transaction_runner, stable_weight, stable_raw,
+                                        triggered_at, stable_at, attempt_count, transaction_count)
+                        attempt_count += 1
+                        if code == 0:
+                            transaction_count += 1
+                        print(f"[WAIT_REMOVE] attempt #{attempt_count} exit={code}", flush=True)
                         publish_service_event(
                             args,
                             "service_state",
                             "WAIT_REMOVE",
                             stable_weight,
                             transaction_count,
-                            "Transaction finished, waiting for object removal.",
+                            {0: "Transaction completed.", 2: "Weight changed, transaction cancelled."}.get(code, "Transaction failed."),
                             {"transaction_exit_code": code},
                         )
                         time.sleep(args.cooldown)
-                        if args.once:
-                            transaction_runner.close()
+                        if args.once or (args.limit and attempt_count >= args.limit):
                             return code
+                        empty_count = 0
                         state = "WAIT_REMOVE"
             elif state == "WAIT_REMOVE":
-                if weight_g < args.empty_threshold_g:
+                empty_count = empty_count + 1 if weight_g < args.empty_threshold_g else 0
+                if empty_count >= args.empty_samples:
                     stable_window = []
                     state = "IDLE"
                     last_sync_at = 0.0
+                    print("[IDLE] scale empty", flush=True)
                     publish_service_event(
                         args,
                         "service_state",
@@ -525,10 +688,11 @@ def main() -> int:
 
             time.sleep(args.poll_interval)
     except KeyboardInterrupt:
-        transaction_runner.close()
         publish_service_event(args, "service_state", state, None, transaction_count, "Smart-Cat service stopped.")
         print("\nSmart-Cat service stopped.")
         return 0
+    finally:
+        transaction_runner.close()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 # Python / local environment
 .venv/
 **/.venv/
+edge/build/
+edge/build-*/
 __pycache__/
 **/__pycache__/
 *.py[cod]
@@ -10,6 +12,8 @@ __pycache__/
 # Runtime outputs and local records
 outputs/*
 !outputs/.gitkeep
+output/*
+!output/.gitkeep
 **/outputs/*
 !**/outputs/.gitkeep
 
@@ -47,6 +51,9 @@ yolo11*-cls.pt
 交付材料*.zip
 交付材料*.rar
 docs/考核要求.md
+docs/简历*.md
+docs/简历*.pdf
+docs/边缘智能预测性维护系统方案说明.md
 
 # Local presentation files
 *.ppt

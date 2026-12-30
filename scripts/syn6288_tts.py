@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import time
 
+from checkout_metrics import mark
+
 
 COMMAND_SYNTHESIZE = 0x01
 
@@ -90,14 +92,16 @@ def speak_syn6288(
     try:
         import serial
     except ImportError as exc:
-        raise SystemExit("pyserial is not installed. Run: python -m pip install pyserial") from exc
+        raise RuntimeError("pyserial is not installed. Run: python -m pip install pyserial") from exc
 
     text = with_control_tags(text, volume=volume, music_volume=music_volume, speed=speed)
     frame = build_syn6288_frame(text, encoding=encoding, music=music, checksum=checksum)
-    with serial.Serial(port=port, baudrate=baudrate, bytesize=8, parity="N", stopbits=1, timeout=timeout) as uart:
+    with serial.Serial(port=port, baudrate=baudrate, bytesize=8, parity="N", stopbits=1, timeout=timeout, write_timeout=timeout) as uart:
         uart.reset_input_buffer()
-        uart.write(frame)
+        if uart.write(frame) != len(frame):
+            raise OSError("Incomplete SYN6288 frame")
         uart.flush()
+        mark("stable_to_uart")
         if post_delay > 0:
             time.sleep(post_delay)
         response = b""

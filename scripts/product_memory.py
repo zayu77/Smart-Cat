@@ -10,10 +10,13 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
+from product_business import MIXED_PRODUCTS_MESSAGE
 
-FEATURE_VERSION = "hsv-grid-v1"
+
+FEATURE_VERSION = "hsv-grid-v2"
+TRAY_MARGIN = 0.20  # 无检测框时，默认秤盘位于画面中央，宽高各占 60%。
 DEFAULT_MEMORY_PATH = Path("records/product_memory.jsonl")
-DEFAULT_SIMILARITY_THRESHOLD = 0.88
+DEFAULT_SIMILARITY_THRESHOLD = 0.94
 DEFAULT_GAP_THRESHOLD = 0.03
 
 
@@ -49,16 +52,19 @@ def append_memory_item(path: Path, item: dict) -> None:
 
 
 def _crop_image(image: np.ndarray, bbox_xyxy: list | tuple | None) -> np.ndarray:
-    if not bbox_xyxy or len(bbox_xyxy) != 4:
-        return image
     height, width = image.shape[:2]
+    if bbox_xyxy is None:
+        dx, dy = int(width * TRAY_MARGIN), int(height * TRAY_MARGIN)
+        return image[dy:height - dy, dx:width - dx]
+    if len(bbox_xyxy) != 4:
+        raise ValueError("Invalid product memory bounding box")
     x1, y1, x2, y2 = [int(round(float(value))) for value in bbox_xyxy]
-    x1 = max(0, min(width - 1, x1))
+    x1 = max(0, min(width, x1))
     x2 = max(0, min(width, x2))
-    y1 = max(0, min(height - 1, y1))
+    y1 = max(0, min(height, y1))
     y2 = max(0, min(height, y2))
     if x2 <= x1 or y2 <= y1:
-        return image
+        raise ValueError("Empty product memory bounding box")
     return image[y1:y2, x1:x2]
 
 
@@ -97,14 +103,20 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     return float(np.dot(a, b) / ((np.linalg.norm(a) * np.linalg.norm(b)) + 1e-8))
 
 
-def best_bbox_from_record(record: dict) -> list | None:
-    detections = record.get("detections")
+def best_bbox(detections: list | None) -> list | None:
     if not isinstance(detections, list) or not detections:
         return None
     best = max(detections, key=lambda item: float(item.get("confidence") or 0) if isinstance(item, dict) else 0)
-    if isinstance(best, dict) and isinstance(best.get("bbox_xyxy"), list):
-        return best["bbox_xyxy"]
-    return None
+    box = best.get("bbox_xyxy") if isinstance(best, dict) else None
+    if box is None:
+        return None
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        raise ValueError("Invalid product memory bounding box")
+    return list(box)
+
+
+def best_bbox_from_record(record: dict) -> list | None:
+    return best_bbox(record.get("detections"))
 
 
 def add_product_memory(
@@ -114,6 +126,8 @@ def add_product_memory(
     product: dict,
     root: Path | None = None,
 ) -> dict:
+    if record.get("status") == "mixed_products":
+        raise ValueError(MIXED_PRODUCTS_MESSAGE)
     source_image = record.get("source_image") or record.get("detection_preview_image")
     if not source_image:
         raise ValueError("Transaction has no source image for product memory")
@@ -143,27 +157,45 @@ def match_product_memory(
     memory_path: Path = DEFAULT_MEMORY_PATH,
     threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
     gap_threshold: float = DEFAULT_GAP_THRESHOLD,
+    bbox_xyxy: list | None = None,
+    diagnostics: dict | None = None,
 ) -> dict | None:
     items = load_memory_items(memory_path)
     if not items:
         return None
-    query = extract_image_feature(image_path)
+    query = extract_image_feature(image_path, bbox_xyxy)
     scored_by_product: dict[str, tuple[float, dict]] = {}
     for item in items:
+        # v1 的有框特征算法未变。旧版无框记录来自整张图，不能与秤盘区域比较。
+        version = item.get("feature_version")
+        boxed = item.get("bbox_xyxy") is not None
+        if boxed != (bbox_xyxy is not None):
+            continue
+        if version != FEATURE_VERSION and not (version == "hsv-grid-v1" and boxed):
+            continue
         product_id = str(item.get("product_id") or "")
         if product_id not in products or products[product_id].get("enabled") is False:
             continue
         similarity = cosine_similarity(query, item.get("embedding", []))
+        if not np.isfinite(similarity):
+            continue
         current = scored_by_product.get(product_id)
         if current is None or similarity > current[0]:
             scored_by_product[product_id] = (similarity, item)
     if not scored_by_product:
+        if diagnostics is not None:
+            diagnostics.update(source="product_memory", status="no_compatible_memory")
         return None
     scored = sorted(scored_by_product.values(), key=lambda pair: pair[0], reverse=True)
     best_score, best_item = scored[0]
     second_score = scored[1][0] if len(scored) >= 2 else 0.0
     gap = best_score - second_score
     if best_score < threshold or gap < gap_threshold:
+        if diagnostics is not None:
+            diagnostics.update(
+                source="product_memory", status="below_threshold" if best_score < threshold else "ambiguous",
+                similarity=round(best_score, 4), similarity_gap=round(gap, 4),
+            )
         return None
     product_id = str(best_item["product_id"])
     return {

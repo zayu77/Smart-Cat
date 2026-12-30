@@ -3,11 +3,40 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
+
+from checkout_metrics import measure
+
+
+@contextlib.contextmanager
+def quiet_native_stdio(enabled: bool):
+    """Keep RKNN's native logs out of machine-readable --json output."""
+    if not enabled:
+        yield
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with open(os.devnull, "w", encoding="utf-8") as devnull:
+        old_stdout = os.dup(1)
+        old_stderr = os.dup(2)
+        try:
+            os.dup2(devnull.fileno(), 1)
+            os.dup2(devnull.fileno(), 2)
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(old_stdout, 1)
+            os.dup2(old_stderr, 2)
+            os.close(old_stdout)
+            os.close(old_stderr)
 
 
 # S 形激活函数：把任意实数压到 (0, 1)（YOLO 类别概率常用）
@@ -30,18 +59,19 @@ def load_labels(path: Path) -> list[str]:
 
 # 读图 → BGR 转 RGB → 缩放到 imgsz×imgsz → 可选归一化 → 可选 NHWC/NCHW 转换
 def preprocess_image(image_path: Path, imgsz: int, layout: str, float_input: bool) -> tuple[np.ndarray, tuple[int, int]]:
-    image = cv2.imread(str(image_path))
+    with measure("image_read"):
+        image = cv2.imread(str(image_path))
     if image is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
 
     original_h, original_w = image.shape[:2]
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    image = cv2.resize(image, (imgsz, imgsz), interpolation=cv2.INTER_LINEAR)
-    if float_input:
-        image = image.astype(np.float32) / 255.0
-
-    if layout == "nchw":
-        image = np.transpose(image, (2, 0, 1))
+    with measure("preprocess"):
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        image = cv2.resize(image, (imgsz, imgsz), interpolation=cv2.INTER_LINEAR)
+        if float_input:
+            image = image.astype(np.float32) / 255.0
+        if layout == "nchw":
+            image = np.transpose(image, (2, 0, 1))
 
     return np.expand_dims(image, axis=0), (original_w, original_h)
 
@@ -226,7 +256,7 @@ class RKNNDetector:
         try:
             from rknnlite.api import RKNNLite
         except ImportError as exc:
-            raise SystemExit(
+            raise RuntimeError(
                 "rknn-toolkit-lite2 is not installed on this board. Install the matching RKNN Lite2 package first."
             ) from exc
 
@@ -261,6 +291,10 @@ class RKNNDetector:
         iou_threshold: float = 0.45,
         max_det: int = 20,
     ) -> list[dict]:
+        return self.infer_image(image_path, conf_threshold, iou_threshold, max_det)[2]
+
+    def infer_image(self, image_path, conf_threshold, iou_threshold, max_det):
+        """Expose tensors from the same inference as the decoded predictions."""
         if self.closed:
             raise RuntimeError("RKNNDetector has been closed")
         input_data, original_size = preprocess_image(
@@ -269,19 +303,17 @@ class RKNNDetector:
             layout=self.layout,
             float_input=self.float_input,
         )
-        outputs = self.rknn.inference(inputs=[input_data])
+        with measure("inference"):
+            outputs = self.rknn.inference(inputs=[input_data])
         if not outputs:
             raise RuntimeError("RKNN returned no outputs.")
-        return decode_detections(
-            outputs[0],
-            labels=self.labels,
-            original_size=original_size,
-            imgsz=self.imgsz,
-            conf_threshold=conf_threshold,
-            iou_threshold=iou_threshold,
-            max_det=max_det,
-            score_sigmoid=self.score_sigmoid,
-        )
+        with measure("postprocess"):
+            detections = decode_detections(
+                outputs[0], labels=self.labels, original_size=original_size, imgsz=self.imgsz,
+                conf_threshold=conf_threshold, iou_threshold=iou_threshold, max_det=max_det,
+                score_sigmoid=self.score_sigmoid,
+            )
+        return input_data, outputs, detections
 
     # 仅返回 NPU 原始输出张量（不做后处理），用于 debug/调阈值
     def raw_output(self, image_path: Path):
@@ -378,32 +410,33 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Print JSON only.")
     args = parser.parse_args()
 
-    detections = predict_rknn_detections(
-        model_path=Path(args.model),
-        image_path=Path(args.input),
-        labels_path=Path(args.labels),
-        imgsz=args.imgsz,
-        layout=args.layout,
-        float_input=args.float_input,
-        conf_threshold=args.conf,
-        iou_threshold=args.iou,
-        max_det=args.max_det,
-        score_sigmoid=args.score_sigmoid,
-    )
-    if args.preview:
-        save_preview(Path(args.input), detections, Path(args.preview))
-
-    debug_info = None
-    if args.debug_output:
-        with RKNNDetector(
+    with quiet_native_stdio(args.json):
+        detections = predict_rknn_detections(
             model_path=Path(args.model),
+            image_path=Path(args.input),
             labels_path=Path(args.labels),
             imgsz=args.imgsz,
             layout=args.layout,
             float_input=args.float_input,
+            conf_threshold=args.conf,
+            iou_threshold=args.iou,
+            max_det=args.max_det,
             score_sigmoid=args.score_sigmoid,
-        ) as detector:
-            debug_info = debug_yolo_output(detector.raw_output(Path(args.input)), detector.labels, args.score_sigmoid)
+        )
+        if args.preview:
+            save_preview(Path(args.input), detections, Path(args.preview))
+
+        debug_info = None
+        if args.debug_output:
+            with RKNNDetector(
+                model_path=Path(args.model),
+                labels_path=Path(args.labels),
+                imgsz=args.imgsz,
+                layout=args.layout,
+                float_input=args.float_input,
+                score_sigmoid=args.score_sigmoid,
+            ) as detector:
+                debug_info = debug_yolo_output(detector.raw_output(Path(args.input)), detector.labels, args.score_sigmoid)
 
     if args.json:
         print(json.dumps({"image": args.input, "model": args.model, "detections": detections, "debug": debug_info}, ensure_ascii=False, indent=2))

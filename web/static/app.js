@@ -8,6 +8,7 @@ let products = {};
     const statusNames = {
       accepted: '已识别',
       memory_matched: '记忆匹配',
+      mixed_products: '混放需分称',
       low_confidence: '低置信度',
       needs_confirm: '待确认',
       manually_confirmed: '已确认',
@@ -39,6 +40,7 @@ let products = {};
 
     function pricingModeText(mode) {
       return ({
+        blocked: '不计价',
         standard: '按原单价计价',
         discount_10_over_1000g: '大重量九折优惠'
       })[mode] || mode || '无';
@@ -183,7 +185,7 @@ let products = {};
           <td>${escapeHtml(record.product_name || record.product_id || '')}</td>
           <td>${Number(record.confidence || 0).toFixed(3)}</td>
           <td>${Math.round(record.weight_g || 0)}g</td>
-          <td>${money(record.total_price)}</td>
+          <td>${record.status === 'mixed_products' ? '不计价' : money(record.total_price)}</td>
           <td>${escapeHtml(record.voice_text || '')}</td>
           <td><button class="link-btn" data-id="${escapeHtml(transactionId)}">详情</button></td>
         `;
@@ -503,6 +505,7 @@ let products = {};
     }
 
     function renderDetail(record) {
+      const mixed = record.status === 'mixed_products';
       const predictions = Array.isArray(record.top_predictions) ? record.top_predictions : [];
       const detections = Array.isArray(record.detections) ? record.detections : [];
       const policy = record.policy || {};
@@ -530,14 +533,14 @@ let products = {};
           <div><span>置信度</span><strong>${Number(record.confidence || 0).toFixed(3)}</strong></div>
           <div><span>置信度差值</span><strong>${record.confidence_gap === undefined || record.confidence_gap === null ? '无' : Number(record.confidence_gap || 0).toFixed(3)}</strong></div>
           <div><span>重量</span><strong>${Math.round(record.weight_g || 0)}g</strong></div>
-          <div><span>总价</span><strong>${record.total_price === undefined || record.total_price === null ? '待确认' : `${money(record.total_price)} 元`}</strong></div>
-          <div><span>单价</span><strong>${money(record.unit_price)} 元/${escapeHtml(record.unit || '')}</strong></div>
+          <div><span>总价</span><strong>${mixed ? '不计价' : record.total_price == null ? '待确认' : `${money(record.total_price)} 元`}</strong></div>
+          <div><span>单价</span><strong>${mixed ? '—' : `${money(record.unit_price)} 元/${escapeHtml(record.unit || '')}`}</strong></div>
           <div><span>修正次数</span><strong>${correctionCount}</strong></div>
           <div><span>识别来源</span><strong>${record.recognition_source === 'product_memory' ? '商品记忆库' : record.recognition_source === 'manual_confirmation' ? '人工确认' : '检测模型'}</strong></div>
         </div>
         <div class="detail-section">
           <h4>商品记忆</h4>
-          ${hasMemoryMatch || hasProductMemory ? `
+          ${mixed ? '混放记录不参与商品记忆。' : hasMemoryMatch || hasProductMemory ? `
             <div class="detail-grid">
               ${hasMemoryMatch ? `
                 <div><span>匹配来源</span><strong>商品记忆库</strong></div>
@@ -584,6 +587,7 @@ let products = {};
             </div>
           ` : '<span class="muted">暂无计价明细，可能是早期交易记录。</span>'}
         </div>
+        ${mixed ? '<p>请分开称重，混放记录不能按单一商品结算。</p>' : `
         <form class="confirm-form" id="confirmForm" data-id="${escapeHtml(record.transaction_id || '')}">
           <h4>人工确认 / 修正</h4>
           <div class="confirm-grid">
@@ -602,7 +606,7 @@ let products = {};
             <button class="primary" type="submit">确认修正</button>
           </div>
           <span class="message" id="confirmMsg">${latestCorrection ? `最近修正：${escapeHtml(latestCorrection.timestamp || '')}` : ''}</span>
-        </form>
+        </form>`}
         <div>
           <strong>语音文本</strong>
           <pre>${escapeHtml(record.voice_text || '')}</pre>

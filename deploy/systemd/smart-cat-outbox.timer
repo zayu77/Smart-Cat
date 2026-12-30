@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry Smart-Cat MQTT outbox periodically
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+Unit=smart-cat-outbox.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

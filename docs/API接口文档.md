@@ -54,11 +54,17 @@ limit    返回数量，默认 100
 
 ```text
 accepted        已可靠识别
+mixed_products  检测到多个商品类别，请分开称重
+memory_matched  商品记忆匹配
 low_confidence  低置信度
 needs_confirm   待人工确认
 unknown         未知商品
 rejected        策略拒绝结算
 ```
+
+`mixed_products` 记录保留重量与各类别检测框，`product_id` 为 `unknown`，`total_price` 为 `null`。该状态不计入销售额，禁止人工或手机语音改成单一商品，禁止绑定记忆。
+
+商品记忆命中时，`memory_match` 包含相似度、类别间分差和特征版本。若尝试检索但未命中，`memory_lookup.status` 可为 `below_threshold`、`ambiguous`、`no_compatible_memory` 或 `error`。前两种附带 `similarity` 与 `similarity_gap`。空库或未检索时该字段可为空。
 
 ## 3. 交易与统计接口
 

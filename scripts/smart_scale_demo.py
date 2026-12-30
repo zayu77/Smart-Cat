@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
+import sys
 import time
 from pathlib import Path
 
 import cv2
 
 from camera_test import parse_device
+from checkout_metrics import annotate, mark, measure
 from transaction_utils import append_jsonl, build_transaction, print_receipt
 from hx711_reader import HX711, filtered_raw, grams_from_raw, load_config
 from mqtt_publisher import load_mqtt_config, publish_device_event, publish_record
@@ -111,30 +114,36 @@ class CameraCapture:
         self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.warmed = False
+        self.frame_seq = 0
+        self.captured_ns = None
 
     # 排空 V4L2 内核缓冲:连续读帧直到 min_reads 帧和 seconds 截止时间两个条件都满足,确保下一帧是最新的
     def drain_buffer(self, seconds: float, min_reads: int) -> None:
-        deadline = time.time() + max(0.0, seconds)
+        deadline = time.monotonic() + max(0.0, seconds)
         reads = 0
-        while reads < min_reads or time.time() < deadline:
-            self.camera.read()
+        while reads < min_reads or time.monotonic() < deadline:
+            ok, _ = self.camera.read()
+            if ok:
+                self.frame_seq += 1
             reads += 1
             time.sleep(0.03)
 
     # 抓拍一张图:首次调用按 warmup 长时间排空(让自动曝光稳定),之后按短时长快速排空
     def capture(self, output: Path, warmup: float) -> tuple[int, int, int]:
         output.parent.mkdir(parents=True, exist_ok=True)
-        if not self.warmed and warmup > 0:
-            self.drain_buffer(seconds=warmup, min_reads=self.FRESH_CAPTURE_MIN_READS)
+        with measure("capture"):
+            seconds = warmup if not self.warmed and warmup > 0 else self.FRESH_CAPTURE_SECONDS
+            self.drain_buffer(seconds=seconds, min_reads=self.FRESH_CAPTURE_MIN_READS)
             self.warmed = True
-        else:
-            self.drain_buffer(seconds=self.FRESH_CAPTURE_SECONDS, min_reads=self.FRESH_CAPTURE_MIN_READS)
-
-        ok, frame = self.camera.read()
-        if not ok or frame is None:
-            raise RuntimeError("Failed to capture image from camera.")
-        if not cv2.imwrite(str(output), frame):
-            raise RuntimeError(f"Failed to save image: {output}")
+            ok, frame = self.camera.read()
+            if not ok or frame is None:
+                raise RuntimeError("Failed to capture image from camera.")
+            self.frame_seq += 1
+            self.captured_ns = time.monotonic_ns()
+            annotate(frame_seq=self.frame_seq, captured_ns=self.captured_ns, frame_shape=list(frame.shape))
+        with measure("image_write"):
+            if not cv2.imwrite(str(output), frame):
+                raise RuntimeError(f"Failed to save image: {output}")
         return frame.shape
 
     # 释放相机设备
@@ -193,6 +202,9 @@ def build_arg_parser(defaults: dict, pre_parser: argparse.ArgumentParser) -> arg
     parser.add_argument("--weight-raw", type=float, default=None, help="Raw HX711 value paired with --weight-g.")
     parser.add_argument("--weight-source", default="hx711", help="Weight source label written to transaction records.")
     parser.add_argument("--records", default="records/transactions.jsonl", help="Transaction JSONL path.")
+    parser.add_argument("--events", default="records/device_events.jsonl", help="Local device events JSONL.")
+    parser.add_argument("--output-dir", default="outputs", help="Root for saved images and previews.")
+    parser.add_argument("--recheck-delta-g", type=float, default=3.0, help="Maximum change before checkout.")
     parser.add_argument("--device-id", default=defaults["device_id"], help="Device ID written to transaction records.")
     parser.add_argument("--accept-confidence", type=float, default=defaults["accept_confidence"], help="Minimum confidence for auto accept.")
     parser.add_argument("--confirm-gap", type=float, default=defaults["confirm_gap"], help="Ask confirmation if Top1-Top2 gap is smaller.")
@@ -238,7 +250,17 @@ def parse_transaction_args(argv: list[str] | None = None):
     return args, runtime_path, runtime_config, policy_path, device_policy
 
 
-# 单次完整交易:抓图 → 称重 → RKNN 识别 → build_transaction → 应用策略 → TTS → 落盘 → MQTT 广播
+class WeightChanged(RuntimeError):
+    """The weight no longer matches the captured scene."""
+
+
+def verify_weight(initial, current, tolerance, minimum=0.0):
+    if (not math.isfinite(initial) or not math.isfinite(current) or current <= 0
+            or current < minimum or not math.isfinite(tolerance) or abs(current - initial) > tolerance):
+        raise WeightChanged(f"Weight changed: {initial:.2f} g -> {current:.2f} g")
+
+
+# 识别后复核，再持久化交易，最后处理外设。
 def run_transaction(
     args,
     runtime_path: Path,
@@ -247,20 +269,10 @@ def run_transaction(
     device_policy: dict,
     rknn_predictor=None,
     camera_capture: CameraCapture | None = None,
+    recheck=None,
 ) -> dict:
 
     image_path = Path(args.image_output)
-    if camera_capture is None:
-        frame_shape = capture_image(
-            device=args.device,
-            output=image_path,
-            width=args.width,
-            height=args.height,
-            warmup=args.warmup,
-        )
-    else:
-        frame_shape = camera_capture.capture(image_path, args.warmup)
-
     if args.weight_g is None:
         raw, weight_g, raw_values = read_hx711_weight(
             config_path=Path(args.hx711_config),
@@ -286,6 +298,11 @@ def run_transaction(
             "config": args.hx711_config,
         }
 
+    if camera_capture is None:
+        frame_shape = capture_image(args.device, image_path, args.width, args.height, args.warmup)
+    else:
+        frame_shape = camera_capture.capture(image_path, args.warmup)
+
     model_path = Path(args.model) if args.model else Path("models/yolo_product_detector.rknn")
     labels_path = Path(args.labels) if args.labels else Path("models/yolo_product_detector.labels.json")
     recognition = recognize_product_detector_rknn(
@@ -308,13 +325,15 @@ def run_transaction(
     )
 
     record = build_transaction(recognition, image_path=image_path, device_id=args.device_id)
-    transaction_image_path = Path("outputs/transactions") / f"{record['transaction_id']}.jpg"
+    transaction_image_path = Path(args.output_dir) / "transactions" / f"{record['transaction_id']}.jpg"
     try:
         transaction_image_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(image_path, transaction_image_path)
+        with measure("image_archive"):
+            shutil.copy2(image_path, transaction_image_path)
         record["source_image"] = str(transaction_image_path)
     except Exception as exc:
         record["source_image_error"] = str(exc)
+        record["source_image"] = None
     apply_policy_to_record(record, device_policy)
     record["camera"] = {
         "device": args.device,
@@ -323,9 +342,10 @@ def run_transaction(
     }
     record["weight_source"] = weight_source
     if record.get("detections") is not None:
-        preview_path = Path("outputs/detections") / f"{record['transaction_id']}.jpg"
+        preview_path = Path(args.output_dir) / "detections" / f"{record['transaction_id']}.jpg"
         try:
-            save_preview(image_path, record.get("detections", []), preview_path)
+            with measure("preview"):
+                save_preview(image_path, record.get("detections", []), preview_path)
             record["detection_preview_image"] = str(preview_path)
         except Exception as exc:
             record["detection_preview_error"] = str(exc)
@@ -339,17 +359,53 @@ def run_transaction(
         }
     record["policy"]["path"] = str(policy_path)
 
-    tts_result = speak_text(
-        record["voice_text"],
-        backend=args.tts,
-        port=args.tts_port,
-        baudrate=args.tts_baudrate,
-        encoding=args.tts_encoding,
-        music=args.tts_music,
-        volume=args.tts_volume,
-        music_volume=args.tts_music_volume,
-        speed=args.tts_speed,
-    )
+    with measure("recheck"):
+        if recheck is not None:
+            weight_source["verified_g"] = recheck()
+        elif args.weight_g is None:
+            _, current, _ = read_hx711_weight(Path(args.hx711_config), args.samples, args.max_deviation, args.gpio_backend)
+            verify_weight(weight_g, current, args.recheck_delta_g)
+            weight_source["verified_g"] = current
+        elif args.weight_source == "service_trigger":
+            raise RuntimeError("Service weight verification is missing")
+
+    record_path = None if args.no_record else Path(args.records)
+    annotate(transaction_id=record["transaction_id"], status=record["status"],
+             priced=record["total_price"] is not None, tts_backend=args.tts, mqtt_enabled=args.mqtt)
+    if record_path is not None:
+        with measure("record_write"):
+            append_jsonl(record_path, record, durable=True)
+        annotate(committed=True)
+
+    def log_event(event):
+        try:
+            append_device_event(Path(args.events), event)
+        except OSError as exc:
+            print(f"[WARN] Cannot write device event: {exc}", file=sys.stderr)
+
+    def delivery_error(channel, exc):
+        message = str(exc)
+        record[channel] = {"error": message}
+        annotate(**{f"{channel}_error": message})
+        print(f"[WARN] {channel} failed for {record['transaction_id']}: {message}", file=sys.stderr)
+        log_event(build_device_event(
+            f"{channel}_failed", args.device_id, device_policy, status="error", message=message,
+            extra={"transaction_id": record["transaction_id"]},
+        ))
+
+    tts_result = None
+    if args.tts != "none":
+        mark("stable_to_dispatch")
+        try:
+            with measure("tts"):
+                tts_result = speak_text(
+                    record["voice_text"], backend=args.tts, port=args.tts_port,
+                    baudrate=args.tts_baudrate, encoding=args.tts_encoding,
+                    music=args.tts_music, volume=args.tts_volume,
+                    music_volume=args.tts_music_volume, speed=args.tts_speed,
+                )
+        except Exception as exc:
+            delivery_error("tts", exc)
     if tts_result is not None:
         record["tts"] = {
             "backend": args.tts,
@@ -364,10 +420,6 @@ def run_transaction(
             "response_hex": tts_result["response"].hex(" ") if tts_result["response"] else "",
         }
 
-    record_path = None if args.no_record else Path(args.records)
-    if record_path is not None:
-        append_jsonl(record_path, record)
-
     event = build_device_event(
         "policy_applied",
         args.device_id,
@@ -379,22 +431,25 @@ def run_transaction(
             "pricing_mode": record.get("pricing", {}).get("mode", ""),
         },
     )
-    append_device_event(Path("records/device_events.jsonl"), event)
+    log_event(event)
 
     if args.mqtt:
         try:
-            mqtt_config = load_mqtt_config(Path(args.mqtt_config))
-            record["mqtt"] = publish_record(record, mqtt_config)
+            with measure("mqtt_record"):
+                mqtt_config = load_mqtt_config(Path(args.mqtt_config))
+                record["mqtt"] = publish_record(record, mqtt_config)
         except Exception as exc:
-            record["mqtt"] = {"error": str(exc)}
+            delivery_error("mqtt", exc)
             if not args.mqtt_optional:
                 raise
-        try:
-            record["device_event"] = publish_device_event(event, mqtt_config)
-        except Exception as exc:
-            record["device_event"] = {"error": str(exc)}
-            if not args.mqtt_optional:
-                raise
+        else:
+            try:
+                with measure("mqtt_event"):
+                    record["device_event"] = publish_device_event(event, mqtt_config)
+            except Exception as exc:
+                delivery_error("device_event", exc)
+                if not args.mqtt_optional:
+                    raise
 
     if args.json:
         print(json.dumps(record, ensure_ascii=False, indent=2))

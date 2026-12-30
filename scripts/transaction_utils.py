@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -18,10 +19,13 @@ def format_optional_money(value) -> str:
 
 
 # 把 dict 序列化为 JSON 字符串并追加一行到 .jsonl 文件（append-only 写入，不读旧内容）
-def append_jsonl(path: Path, record: dict) -> None:
+def append_jsonl(path: Path, record: dict, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if durable:
+            file.flush()
+            os.fsync(file.fileno())
 
 
 # 把识别结果（recognition dict）拼装成一条完整交易记录（加 transaction_id / timestamp / device_id / 源图）
@@ -65,8 +69,11 @@ def print_receipt(record: dict, record_path: Path | None) -> None:
         print(f"重量：{float(record['weight_g']):.0f} 克")
     else:
         print(f"重量：待确认")
-    print(f"单价：{format_optional_money(record.get('unit_price'))} 元/{record['unit']}")
-    print(f"总价：{format_optional_money(record.get('total_price'))} 元")
+    if record["status"] == "mixed_products":
+        print("总价：不计价")
+    else:
+        print(f"单价：{format_optional_money(record.get('unit_price'))} 元/{record['unit']}")
+        print(f"总价：{format_optional_money(record.get('total_price'))} 元")
     print(f"语音播报：{record['voice_text']}")
     if record.get("detection_preview_image"):
         print(f"检测图：{record['detection_preview_image']}")

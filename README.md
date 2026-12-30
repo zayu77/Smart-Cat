@@ -2,7 +2,25 @@
 
 基于视觉与多传感器融合的边缘智能称重识别一体机。
 
+[Smart-Cat 2.0 开发清单与优先级](docs/Smart-Cat-2.0-开发清单.md)
+
+[03～05 板端验收指南](docs/板端验收-03-05.md) 包含交易保护、冷启动与预热性能统计、摄像头及 RKNN 四组对照实验。
+
+[C++17 / CMake 板端工程](edge/README.md) 是 P1 嵌入式 Linux 主线的入口。
+
 项目主线：鲁班猫 3 / RK3576 + 摄像头 + HX711 称重 + RKNN/NPU 商品检测识别 + SYN6288 动态语音播报 + MQTT 云边通信 + Web 管理后台。
+
+## 两条实现主线
+
+### Python 应用主线
+
+Python 主线用于快速验证业务闭环和 Web 管理能力，包含商品检测、称重交易、计价、JSONL 记录、MQTT 云边同步、人工确认、商品记忆库和 Flask 后台。入口位于 `bin/`，主要代码位于 `scripts/`，适合业务策略迭代、数据采集和模型实验。
+
+### C++17 嵌入式 Linux 主线
+
+C++ 主线位于 `edge/`，面向板端长期运行和硬件资源控制，使用 C++17、CMake、V4L2、RKNN C API、libgpiod、SQLite、MQTT socket 客户端和 systemd。当前已经完成真实摄像头、RKNN、HX711、SYN6288、SQLite outbox、MQTT 补传和 systemd 服务接入。
+
+两条主线共用模型、硬件参数和验收结果。Python 主线保留较快的实验与后台能力，C++ 主线承担板端交易状态机和嵌入式运行时。板端 C++ 部署说明见 [`edge/README.md`](edge/README.md) 和 [`deploy/README.md`](deploy/README.md)。
 
 ## 功能概览
 
@@ -20,12 +38,22 @@ Web 后台：交易流水、筛选、详情、CSV 导出、商品维护、统计
 
 当前检测模型自动识别 `apple`、`banana`、`orange`。其它商品先进入 `unknown / 待确认`，再通过 Web 后台或手机语音补盲修正为番茄、梨等商品。修正时 Web 后台会通过 MQTT 下发 `bind_memory` 命令，板端使用本地交易图片生成 `records/product_memory.jsonl`；后续再次遇到相似商品时，可进入 `memory_matched` 状态并自动计价。
 
+### 混放与商品记忆
+
+当检测器过滤后仍有两个及以上商品类别时，系统返回 `mixed_products`，提示分开称重，不生成总价，也不允许将混放交易修正或绑定为单一商品。同类多件仍按总重计价。漏检的第二种商品无法触发该规则。
+
+商品记忆入库与查询都优先使用当前图片置信度最高的检测框。无框时默认截取画面中央宽、高各 60% 的区域，部署时应检查秤盘位置。两种取图范围分开匹配。旧版有框特征仍可用，旧版无框特征保留在文件中，需重新确认绑定才能参与匹配。
+
+默认相似度门槛为 `0.94`，类别间分差门槛为 `0.03`。使用单图识别脚本时可用 `--memory-threshold` 和 `--memory-gap` 做现场对照。详见[取图规则与测试记录](docs/开发日志.md#smart-cat-20-混放拦截与商品记忆)。
+
 ## 项目结构
 
 ```text
 bin/                    板端一键运行入口脚本
 config/                 商品表、MQTT、设备运行参数、策略配置
 docs/                   API 文档、开发日志、项目说明材料
+deploy/                 systemd 服务、环境模板和板端安装脚本
+edge/                   C++17 / CMake 嵌入式 Linux 主线
 models/                 当前 YOLO11 检测模型与 RKNN 部署文件
 records/                交易、设备事件、策略历史、语音命令记录
 scripts/                当前主链路 Python 脚本
@@ -74,8 +102,8 @@ models/yolo_product_detector.labels.json
 | --- | --- | --- | --- |
 | USB 摄像头 | USB | USB 口 | 默认 OpenCV 设备号 `0` |
 | USB 无线网卡 | USB | USB 口 | 用于连接 WiFi、MQTT broker 和 Web 后台网络 |
-| HX711 | DT / DOUT | GPIO4_A6 / GPIO number 134 / gpiochip4 line 6 | 称重 ADC 数据线 |
-| HX711 | SCK / CLK | GPIO4_A4 / GPIO number 132 / gpiochip4 line 4 | 称重 ADC 时钟线 |
+| HX711 | DT / DOUT | GPIO4_A6 / GPIO number 134 / gpiochip4 line 6/引脚7 | 称重 ADC 数据线 |
+| HX711 | SCK / CLK | GPIO4_A4 / GPIO number 132 / gpiochip4 line 4/引脚11 | 称重 ADC 时钟线 |
 | HX711 | VCC | 3.3V | 当前接 3.3V 供电 |
 | HX711 | GND | GND | 与鲁班猫共地 |
 | 称重传感器 | E+ / E- / A+ / A- | 接入 HX711 对应端子 | 按传感器线色定义连接 |
@@ -182,7 +210,7 @@ chmod +x bin/*.sh
 ./bin/run_smart_scale.sh
 ```
 
-该入口会先从 MQTT retained 主题同步运行参数和设备策略，再执行拍照、RKNN 检测、HX711 称重、策略计价、SYN6288 播报、JSONL 记录、设备事件回传和 MQTT 交易上报。
+该入口先同步运行参数和策略，再称重、拍照、执行 RKNN 检测和策略计价。使用实际 HX711 时会在落盘前复核重量。交易写入 JSONL 并执行 fsync 后才播报和上报。串口和 MQTT 失败事件按交易 ID 记录在设备事件中。显式传入 `--weight-g` 的独立演示跳过硬件读秤。
 
 临时覆盖参数示例：
 
@@ -196,6 +224,16 @@ chmod +x bin/*.sh
 ./bin/run_smart_scale_service.sh
 ```
 
+C++ systemd 服务部署：
+
+```bash
+sudo bash deploy/install_systemd.sh
+sudo editor /etc/smart-cat/edge.env
+sudo systemctl restart smart-cat-edge.service smart-cat-outbox.timer
+```
+
+systemd 运行的是 `edge/build-rk3576-p09/smart_cat_edge` 的 service 模式，交易完成后写入 SQLite，`smart-cat-outbox.timer` 负责 MQTT outbox 定时补传。部署和验收步骤见 [`deploy/README.md`](deploy/README.md)。
+
 常驻流程：
 
 ```text
@@ -204,9 +242,10 @@ chmod +x bin/*.sh
 -> 空秤时预加载 RKNN runtime，并保持摄像头打开
 -> 重量超过触发阈值
 -> 连续多次读数稳定
--> 拍照前刷新摄像头缓冲帧，并使用预加载 RKNN runtime 执行识别、计价、播报、记录和上报
+-> 监测重量、刷新摄像头缓冲帧、使用预加载 RKNN runtime 识别和计价
+-> 再次读秤复核，超差取消，否则先持久化再播报和上报
 -> 交易结束后释放本次 RKNN runtime
--> 等待物体拿走
+-> 等待连续两次读到空秤
 -> 回到空秤待机
 ```
 

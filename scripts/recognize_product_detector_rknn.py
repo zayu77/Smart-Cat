@@ -6,9 +6,16 @@ import argparse
 import json
 from pathlib import Path
 
+from checkout_metrics import measure
 from predict_rknn_detector import RKNNDetector, predict_rknn_detections
 from product_business import build_status, build_voice_text, format_money, load_products
-from product_memory import DEFAULT_MEMORY_PATH, match_product_memory
+from product_memory import (
+    DEFAULT_GAP_THRESHOLD,
+    DEFAULT_MEMORY_PATH,
+    DEFAULT_SIMILARITY_THRESHOLD,
+    best_bbox,
+    match_product_memory,
+)
 
 
 # 同一商品被 YOLO 多次检测到时，只保留置信度最高的那一个（按 product_id 去重）
@@ -42,8 +49,8 @@ def recognize_product_detector_rknn(
     score_sigmoid: bool = False,
     detector: RKNNDetector | None = None,
     memory_path: Path = DEFAULT_MEMORY_PATH,
-    memory_threshold: float = 0.88,
-    memory_gap: float = 0.03,
+    memory_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    memory_gap: float = DEFAULT_GAP_THRESHOLD,
 ) -> dict:
     products = load_products(products_path)
     if detector is None:
@@ -76,15 +83,16 @@ def recognize_product_detector_rknn(
     confidence_gap = None
     if len(predictions) >= 2:
         confidence_gap = confidence - predictions[1][1]
-    if not detected_product_id or detected_product_id not in products:
+    # NMS 已过滤重叠框。混放判断使用全部剩余类别，不能被展示用的 topk 截断。
+    mixed = len(product_detections) > 1
+    if mixed or not detected_product_id or detected_product_id not in products:
         product_id = "unknown"
         product = {
-            "name": "未知商品",
-            "voice_name": "未知商品",
+            "name": "混合商品" if mixed else "未知商品",
             "unit": "斤",
             "unit_price": 0.0,
         }
-        status = "unknown"
+        status = "mixed_products" if mixed else "unknown"
     else:
         detected_product = products[detected_product_id]
         status = build_status(predictions, accept_confidence, confirm_gap)
@@ -101,18 +109,22 @@ def recognize_product_detector_rknn(
             }
 
     memory_match = None
-    if status in {"unknown", "low_confidence", "needs_confirm"}:
+    memory_lookup = {}
+    if status in {"unknown", "low_confidence", "needs_confirm"} and (weight_g is None or weight_g > 0):
         try:
-            memory_match = match_product_memory(
-                image_path=image_path,
-                products=products,
-                memory_path=memory_path,
-                threshold=memory_threshold,
-                gap_threshold=memory_gap,
-            )
+            with measure("memory_lookup"):
+                memory_match = match_product_memory(
+                    image_path=image_path,
+                    products=products,
+                    memory_path=memory_path,
+                    threshold=memory_threshold,
+                    gap_threshold=memory_gap,
+                    bbox_xyxy=best_bbox(product_detections),
+                    diagnostics=memory_lookup,
+                )
         except Exception as exc:
-            memory_match = {"source": "product_memory", "status": "error", "error": str(exc)}
-        if memory_match and memory_match.get("status") == "matched":
+            memory_lookup = {"source": "product_memory", "status": "error", "error": str(exc)}
+        if memory_match:
             product_id = str(memory_match["product_id"])
             product = products[product_id]
             status = "memory_matched"
@@ -138,8 +150,8 @@ def recognize_product_detector_rknn(
         "top_predictions": [{"product_id": label, "confidence": round(float(score), 4)} for label, score in predictions],
         "detections": product_detections,
         "recognition_source": "product_memory" if status == "memory_matched" else "detector",
-        "memory_match": memory_match if memory_match and memory_match.get("status") == "matched" else None,
-        "memory_lookup": memory_match if memory_match and memory_match.get("status") == "error" else None,
+        "memory_match": memory_match,
+        "memory_lookup": memory_lookup or None,
         "detector": {
             "has_box": bool(product_detections),
             "raw_detection_count": len(detections),
@@ -170,8 +182,8 @@ def main() -> int:
     parser.add_argument("--max-det", type=int, default=20, help="Maximum detections after NMS.")
     parser.add_argument("--score-sigmoid", action="store_true", help="Apply sigmoid to output scores before filtering.")
     parser.add_argument("--memory", default=str(DEFAULT_MEMORY_PATH), help="Product memory JSONL path.")
-    parser.add_argument("--memory-threshold", type=float, default=0.88, help="Minimum product memory similarity.")
-    parser.add_argument("--memory-gap", type=float, default=0.03, help="Minimum similarity gap between top memory matches.")
+    parser.add_argument("--memory-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD, help="Minimum product memory similarity.")
+    parser.add_argument("--memory-gap", type=float, default=DEFAULT_GAP_THRESHOLD, help="Minimum similarity gap between top memory matches.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON only.")
     args = parser.parse_args()
 
@@ -207,7 +219,7 @@ def main() -> int:
     print(f"Product name: {result['product_name']}")
     print(f"Confidence: {result['confidence']:.3f}")
     print(f"Detections: {len(result['detections'])}")
-    if result["product_id"]:
+    if result["product_id"] != "unknown":
         print(f"Unit price: {format_money(result['unit_price'])} yuan/{result['unit']}")
     if result["weight_g"] is not None and result["total_price"] is not None:
         print(f"Weight: {result['weight_g']:.0f} g")

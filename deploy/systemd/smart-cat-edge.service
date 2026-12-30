@@ -1,0 +1,21 @@
+[Unit]
+Description=Smart-Cat embedded transaction pipeline
+Wants=dev-video0.device
+After=dev-video0.device network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/cat/Smart-Cat
+EnvironmentFile=-/etc/smart-cat/edge.env
+ExecStart=/bin/bash /home/cat/Smart-Cat/deploy/run_edge_service.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
